@@ -72,6 +72,29 @@ def current_turn(cfg: dict, screen: str, *, now_minutes: int, launch_seed: int,
     return pick_scene(turns, every, now_minutes, launch_seed)
 
 
+def pictures_soon(cfg: dict, screen: str, *, now_minutes: int, launch_seed: int,
+                  all_done: Callable[[], bool] = lambda: False, chosen: Optional[dict] = None) -> List[str]:
+    """The pictures whose stats (light()'s image_stats) a screen needs now or at its next turn,
+    so they can be measured ahead of time: a scene's that fades between versions (its colours
+    are matched), or that daylight lights."""
+    source, _ = screen_source(cfg, screen, all_done)
+    if source is None:
+        return []
+    every = int(source.get("every") or 0)
+    tint = cfg.get("light") or {}
+    out: List[str] = []
+    for at in [now_minutes] + ([now_minutes + every] if every > 0 else []):
+        turn = current_turn(cfg, screen, now_minutes=at, launch_seed=launch_seed, all_done=all_done, chosen=chosen)
+        scene = scene_for_turn(cfg, turn or "")
+        if scene is None:
+            continue
+        images = [v["image"] for v in scene.get("versions") or [] if v.get("image")]
+        lit = tint.get("tint") and (tint.get("scope", "day") == "all" or scene.get("kind") == "day")
+        if lit or len(images) > 1:
+            out += [name for name in images if name not in out]
+    return out
+
+
 def showing(cfg: dict, turn: Optional[str]) -> Optional[dict]:
     """What a turn shows: {"scene": id, "image": name} for an album's picture, else {"scene"}."""
     if not turn:

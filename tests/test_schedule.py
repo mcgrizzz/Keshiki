@@ -7,6 +7,7 @@ from keshiki.schedule import (
     grade_toward,
     light,
     pick_scene,
+    pictures_soon,
     scene_for_turn,
     screen_turns,
     showing,
@@ -366,3 +367,23 @@ def test_a_blurred_screen_shows_copies_smaller_the_more_the_blur():
     assert [src(b) for b in (0, 1, 2, 3, 4, 8, 15, 16, 30)] == [
         "/img/p.jpg", "/img/p.jpg", "/copy-1/p.jpg", "/copy-1/p.jpg", "/copy-2/p.jpg", "/copy-4/p.jpg",
         "/copy-4/p.jpg", "/copy-8/p.jpg", "/copy-8/p.jpg"]
+
+
+def test_the_pictures_to_measure_ahead_are_those_a_screen_fades_or_lights_now_and_next():
+    cfg, _ = migrate({})
+    cfg["scenes"] = [
+        {"id": "d", "name": "D", "kind": "day", "versions": [{"label": "", "image": "dawn"}, {"label": "", "image": "dusk"}]},
+        {"id": "s", "name": "S", "kind": "single", "versions": [{"label": "", "image": "still"}]},
+        {"id": "a", "name": "A", "kind": "album", "versions": [{"label": "", "image": n} for n in ("p", "q", "r")]},
+    ]
+    soon = lambda: pictures_soon(cfg, "main", now_minutes=0, launch_seed=0)   # noqa: E731
+    cfg["screens"]["main"]["scenes"] = ["d"]
+    assert soon() == ["dawn", "dusk"]   # every version crossfades into the next
+    cfg["screens"]["main"]["scenes"] = ["s"]
+    assert soon() == []                 # one picture, unlit: never measured
+    cfg["light"]["tint"], cfg["light"]["scope"] = True, "all"
+    assert soon() == ["still"]
+    # An album taking turns: the picture showing and the next one.
+    cfg["screens"]["main"].update(scenes=["a"], every=60)
+    now, nxt = (current_turn(cfg, "main", now_minutes=m, launch_seed=0) for m in (0, 60))
+    assert soon() == [cfg["scenes"][2]["versions"][int(t.split("#")[1])]["image"] for t in (now, nxt)]

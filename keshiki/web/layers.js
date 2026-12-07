@@ -48,6 +48,10 @@
     return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   }
 
+  // A backdrop's frost as a whole backdrop-filter: none without any (blur(0px) is still a
+  // backdrop filter, reading and redrawing what's behind it each frame the picture changes).
+  const frost = (px) => (Number(px) > 0 ? `blur(${Number(px)}px)` : "none");
+
   // A layer is its picture (whichever file it's read from) at its blur.
   const layerKey = (layer, blur) => `${layer.image || layer.src}@${blur || 0}`;
 
@@ -110,6 +114,7 @@
 
     // Window size and this webview's offset in it, in CSS px.
     geom(g) {
+      this.width = g.w;   // what set() sizes the bloom by, without measuring the page
       Object.assign(this.root.style, {
         left: -g.x + "px", top: -g.y + "px", width: g.w + "px", height: g.h + "px",
         right: "auto", bottom: "auto",
@@ -254,7 +259,12 @@
       if (!prev || !prev.layers || prev.layers.length !== look.layers.length) return false;
       if (prev.dim !== look.dim || prev.blur !== look.blur) return false;
       const near = (a, b) => Math.abs((a || 0) - (b || 0)) <= 0.03;
-      const nearAll = (a, b) => (!a && !b) || (a && b && a.flat(Infinity).every((x, i) => near(x, b.flat(Infinity)[i])));
+      const nearAll = (a, b) => {
+        if (!a && !b) return true;
+        if (!a || !b) return false;
+        const y = b.flat(Infinity);
+        return a.flat(Infinity).every((x, i) => near(x, y[i]));
+      };
       return look.layers.every((l, i) => {
         const p = prev.layers[i];
         return layerKey(p) === layerKey(l) && p.lights === l.lights && near(p.opacity, l.opacity) && near(p.glow, l.glow)
@@ -282,7 +292,7 @@
       el.lights.style.opacity = String(glow);
       el.lights.style.filter = `brightness(${1 + 0.35 * glow})`;
       // The bloom's spread follows the size of what it's drawn on.
-      const spread = Math.max(3, Math.round((this.root.clientWidth || 1200) * 0.009));
+      const spread = Math.max(3, Math.round((this.width || this.root.clientWidth || 1200) * 0.009));
       // bloom 0.5 is the standard look; 1 doubles it, 0 turns it off.
       const bloom = layer.bloom ?? 0.5;
       el.bloom.style.opacity = String(Math.min(1, 2 * bloom * glow));
@@ -409,7 +419,11 @@
           if (!this.cleared.has(el)) {
             this.cleared.set(el, [el.style.getPropertyValue("background-color"), el.style.getPropertyPriority("background-color")]);
           }
-          el.style.setProperty("background-color", "transparent", "important");
+          // Only once: a write is a change the observer above hears, and would visit again.
+          if (el.style.getPropertyValue("background-color") !== "transparent"
+              || el.style.getPropertyPriority("background-color") !== "important") {
+            el.style.setProperty("background-color", "transparent", "important");
+          }
         }
         if (depth < 8) this.visit(el, depth + 1);
       }
@@ -531,8 +545,8 @@
       const decks = !!s && html.classList.contains("keshiki-on") && !!document.querySelector("center > table tr.deck");
       const table = (s && s.table) || {}, panel = (s && s.panel) || {};
       const vars = {
-        "--kk-table": (table.opacity ?? 40) + "%", "--kk-table-frost": (table.frost || 0) + "px",
-        "--kk-panel": (panel.opacity ?? 40) + "%", "--kk-panel-frost": (panel.frost || 0) + "px",
+        "--kk-table": (table.opacity ?? 40) + "%", "--kk-table-frost": frost(table.frost),
+        "--kk-panel": (panel.opacity ?? 40) + "%", "--kk-panel-frost": frost(panel.frost),
         "--kk-panel-color": panel.color || "var(--canvas-elevated, #363636)",
       };
       html.classList.toggle("keshiki-decks", decks);
@@ -590,6 +604,12 @@
   const unlin = (c) => (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.max(c, 0) ** (1 / 2.4) - 0.055);
   const clamp = (x) => Math.min(1, Math.max(0, x));
   const luminance = (c) => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+  // lin and unlin of 0-1 by table, for paint's loops over every pixel (two powers each, per
+  // channel, otherwise): off by under 0.2% at most, far finer than the colour under text needs.
+  const STEPS = 4096;
+  const LIN = Float32Array.from({ length: STEPS + 1 }, (_, i) => lin(i / STEPS));
+  const UNLIN = Float32Array.from({ length: STEPS + 1 }, (_, i) => unlin(i / STEPS));
+  const slot = (c) => (c <= 0 ? 0 : c >= 1 ? STEPS : (c * STEPS + 0.5) | 0);
   const ratio = (a, b) => {
     const x = luminance(a), y = luminance(b);
     return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
@@ -676,6 +696,9 @@
       const ctx = Object.assign(document.createElement("canvas"), { width: W, height: H })
         .getContext("2d", { willReadFrequently: true });
       let first = true;
+      // Only this look's pictures are kept (a page showing all day goes through many).
+      const srcs = new Set((look.layers || []).map((l) => l.src));
+      for (const src of pictures.keys()) if (!srcs.has(src)) pictures.delete(src);
       for (const layer of look.layers || []) {
         const img = await picture(layer.src);
         if (!img) continue;
@@ -688,10 +711,10 @@
         const M = layer.light || [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
         const a = first ? 1 : layer.opacity;
         for (let i = 0, j = 0; i < px.length; i += 4, j += 3) {
-          const r = lin(clamp(px[i] / 255 * g[0][0] + g[1][0]));
-          const gg = lin(clamp(px[i + 1] / 255 * g[0][1] + g[1][1]));
-          const b = lin(clamp(px[i + 2] / 255 * g[0][2] + g[1][2]));
-          for (let k = 0; k < 3; k++) out[j + k] = out[j + k] * (1 - a) + unlin(clamp(M[k][0] * r + M[k][1] * gg + M[k][2] * b)) * a;
+          const r = LIN[slot(px[i] / 255 * g[0][0] + g[1][0])];
+          const gg = LIN[slot(px[i + 1] / 255 * g[0][1] + g[1][1])];
+          const b = LIN[slot(px[i + 2] / 255 * g[0][2] + g[1][2])];
+          for (let k = 0; k < 3; k++) out[j + k] = out[j + k] * (1 - a) + UNLIN[slot(M[k][0] * r + M[k][1] * gg + M[k][2] * b)] * a;
         }
         first = false;
       }
@@ -717,28 +740,40 @@
     }
 
     // The fills over the picture behind a text run, back to front: panels behind it, then its
-    // own see-through ancestors (the deck table's).
-    fills(el, r) {
+    // own see-through ancestors (the deck table's). `seen`: what one pass has worked out
+    // already (sharing it, a page's many text runs don't each measure the same panels and
+    // ancestors again).
+    fills(el, r, seen = this.seen()) {
       const out = [];
-      for (const panel of this.panels()) {
-        const b = panel.getBoundingClientRect();
-        if (r.left >= b.left && r.right <= b.right && r.top >= b.top && r.bottom <= b.bottom) {
-          const f = parseColor(getComputedStyle(panel).backgroundColor);
-          if (f && f[3] > 0) out.push(f);
-        }
+      for (const { b, f } of seen.panels) {
+        if (r.left >= b.left && r.right <= b.right && r.top >= b.top && r.bottom <= b.bottom) out.push(f);
       }
-      const own = [];
-      for (let a = el; a && a !== this.root; a = a.parentElement) {   // the root's own background is behind the stage
-        const f = parseColor(getComputedStyle(a).backgroundColor);
-        if (f && f[3] > 0) own.unshift(f);
+      return out.concat(this.own(el, seen));
+    }
+
+    seen() {
+      return { own: new Map(), panels: this.panels().map((panel) => ({
+        b: panel.getBoundingClientRect(), f: parseColor(getComputedStyle(panel).backgroundColor) }))
+        .filter(({ f }) => f && f[3] > 0) };
+    }
+
+    // An element's see-through ancestors and its own fill, outermost first.
+    own(el, seen) {
+      if (!el || el === this.root) return [];   // the root's own background is behind the stage
+      let fills = seen.own.get(el);
+      if (!fills) {
+        const f = parseColor(getComputedStyle(el).backgroundColor);
+        fills = this.own(el.parentElement, seen);
+        if (f && f[3] > 0) fills = fills.concat([f]);
+        seen.own.set(el, fills);
       }
-      return out.concat(own);
+      return fills;
     }
 
     // Every element with its own text: its colour as the page set it, and the worst
     // contrast with what's behind its text.
     texts(p) {
-      const found = new Map();
+      const found = new Map(), seen = this.seen();
       const walker = document.createTreeWalker(this.root, NodeFilter.SHOW_TEXT);
       for (let n = walker.nextNode(); n; n = walker.nextNode()) {
         const el = n.parentElement;
@@ -752,7 +787,7 @@
         range.selectNodeContents(n);
         for (const r of range.getClientRects()) {
           if (r.width < 2 || r.height < 2) continue;
-          const bg = this.under(p, r, this.fills(el, r));
+          const bg = this.under(p, r, this.fills(el, r, seen));
           if (!bg) continue;
           const q = ratio(fg, bg);
           const was = found.get(el);
@@ -842,6 +877,7 @@
     backdrops,
     backdrop,
     Contrast,
+    frost,
     get contrast() { return contrast; },
     // The main window's stage, behind everything on the page.
     mount(geom, look) {

@@ -81,8 +81,8 @@ def synthetic_curve(sunrise: int, sunset: int, latitude: float = 45.0) -> List[f
 def crossing(curve: List[float], degrees: float, rising: bool) -> float:
     """The minute the sun passes `degrees` going up (rising) or down. If it never
     gets there today, the moment it comes closest: its lowest or highest point."""
-    top = max(range(1441), key=curve.__getitem__)
-    bottom = min(range(1441), key=curve.__getitem__)
+    day = curve[:1441]
+    top, bottom = day.index(max(day)), day.index(min(day))   # the first of each, in C
     if degrees >= curve[top]:
         return float(top)
     if degrees <= curve[bottom]:

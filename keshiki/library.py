@@ -17,8 +17,9 @@ import os
 import re
 import secrets
 import shutil
+import threading
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote
 
 ADDON_DIR = Path(__file__).resolve().parents[1]
@@ -47,24 +48,52 @@ def image_url(name: str) -> str:
     return f"/_addons/{ADDON_DIR.name}/user_files/images/{quote(name)}"
 
 
-def picture_info(name: str) -> Dict[str, str]:
+def picture_info(name: str, made: Optional[set] = None) -> Dict[str, str]:
     """A linked picture for the settings page. Its thumbnail may not be made yet (it's made in
-    the background): then "" (the page fills it in later), never the picture itself."""
-    made = (THUMBS / _thumb_name(name)).exists()
-    return {"name": name, "url": image_url(name), "thumb": thumb_url(name) if made else ""}
+    the background): then "" (the page fills it in later), never the picture itself. `made`:
+    the thumbnails there are (made_thumbs), for many pictures at once."""
+    thumb = _thumb_name(name)
+    return {"name": name, "url": image_url(name), "thumb": _thumb_link(thumb) if _made(thumb, made) else ""}
 
 
-def thumb_url(name: str) -> str:
-    if (THUMBS / _thumb_name(name)).exists():
-        return f"/_addons/{ADDON_DIR.name}/user_files/thumbs/{quote(_thumb_name(name))}"
-    return image_url(name)
+def thumb_url(name: str, made: Optional[set] = None) -> str:
+    """The picture's thumbnail, or the picture itself if it has none. `made`: the thumbnails
+    there are (made_thumbs), for a whole list at once."""
+    thumb = _thumb_name(name)
+    return _thumb_link(thumb) if _made(thumb, made) else image_url(name)
+
+
+def _thumb_link(thumb: str) -> str:
+    return f"/_addons/{ADDON_DIR.name}/user_files/thumbs/{quote(thumb)}"
+
+
+# File names as the file system compares them (Windows ignores case).
+_fold = str.casefold if os.name == "nt" else str
+
+
+def made_thumbs() -> set:
+    """The names in the thumbnail folder (for has_thumb): one listing instead of a check per picture."""
+    try:
+        return {_fold(n) for n in os.listdir(THUMBS)}
+    except OSError:
+        return set()
+
+
+def has_thumb(name: str, made: Optional[set] = None) -> bool:
+    """Whether the picture's thumbnail has been made; `made` from made_thumbs, for many at once."""
+    return _made(_thumb_name(name), made)
+
+
+def _made(thumb: str, made: Optional[set]) -> bool:
+    return _fold(thumb) in made if made is not None else (THUMBS / thumb).exists()
 
 
 def list_images() -> List[Dict[str, str]]:
     if not IMAGES.is_dir():
         return []
     files = sorted((p for p in IMAGES.iterdir() if p.suffix.lower() in EXTENSIONS), key=lambda p: p.name.lower())
-    return [{"name": p.name, "url": image_url(p.name), "thumb": thumb_url(p.name)} for p in files]
+    made = made_thumbs()
+    return [{"name": p.name, "url": image_url(p.name), "thumb": thumb_url(p.name, made)} for p in files]
 
 
 def import_files(paths: List[str]) -> List[str]:
@@ -142,8 +171,9 @@ def list_trash() -> List[Dict[str, str]]:
         return []
     files = sorted((p for p in TRASH.iterdir() if p.suffix.lower() in EXTENSIONS), key=lambda p: p.name.lower())
     url = f"/_addons/{ADDON_DIR.name}/user_files/trash/"
+    made = made_thumbs()
     return [{"name": p.name, "url": url + quote(p.name),
-             "thumb": thumb_url(p.name) if (THUMBS / _thumb_name(p.name)).exists() else url + quote(p.name)}
+             "thumb": _thumb_link(_thumb_name(p.name)) if has_thumb(p.name, made) else url + quote(p.name)}
             for p in files]
 
 
@@ -155,10 +185,23 @@ def empty_trash() -> int:
     return len(gone)
 
 
-def make_thumb(path: Path, name: str = "") -> None:
-    from aqt.qt import QImage, Qt
+def read_small(path: Path, width: int):
+    """The picture as a QImage at most `width` wide. A JPEG is decoded straight at about that
+    size, a fraction of the work of decoding it whole (a camera photo: a third of the time);
+    only for small uses (thumbnails, measuring), as it's a little less sharp."""
+    from aqt.qt import QImageReader, QSize
 
-    image = QImage(str(path))
+    reader = QImageReader(str(path))
+    size = reader.size()
+    if size.isValid() and size.width() > width:
+        reader.setScaledSize(QSize(width, max(1, round(size.height() * width / size.width()))))
+    return reader.read()
+
+
+def make_thumb(path: Path, name: str = "") -> None:
+    from aqt.qt import Qt
+
+    image = read_small(path, THUMB_WIDTH)
     if image.isNull():
         return   # a format Qt can't read; the full image stands in
     THUMBS.mkdir(parents=True, exist_ok=True)
@@ -192,26 +235,61 @@ def _safe_name(name: str) -> str:
 
 
 _stats: Dict[str, Optional[dict]] = {}
+# Measuring can run on a worker (warm_stats) as well as the main thread: one at a time, so a
+# picture is measured once and its files are never written by two at once.
+_measuring = threading.Lock()
 
 
 def image_stats(name: str) -> Optional[dict]:
     """Each colour channel's mean and spread (0-1) for light matching, and whether the
     picture has lights of its own ("lights"), or None when the image can't be read.
     Worked out once, then kept beside the thumbnail."""
-    if name not in _stats:
-        path = THUMBS / _stats_name(name)
-        try:
-            stats = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            stats = _measure(name)
-        if stats is not None and "lights" not in stats:
-            luma = 0.2126 * stats["mean"][0] + 0.7152 * stats["mean"][1] + 0.0722 * stats["mean"][2]
-            # Only a picture that shows night has lights worth finding.
-            stats["lights"] = luma < NIGHT_LUMA and find_lights(image_path(name), THUMBS / _lights_name(name))
-            THUMBS.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(stats), encoding="utf-8")
-        _stats[name] = stats
+    if name in _stats:
+        return _stats[name]
+    with _measuring:
+        if name not in _stats:
+            _stats[name] = _load_stats(name)
     return _stats[name]
+
+
+def known_stats(name: str) -> bool:
+    """Whether image_stats has this picture at hand (no measuring)."""
+    return name in _stats
+
+
+def warm_stats(names: Iterable[str]) -> None:
+    """Measure pictures ahead of showing them (slow: on a worker thread), so the main thread
+    finds them at hand. A picture that can't be measured is left for the main thread."""
+    for name in names:
+        try:
+            image_stats(name)
+        except Exception:   # noqa: BLE001 - the main thread tries again, and says why
+            pass
+
+
+def _load_stats(name: str) -> Optional[dict]:
+    path = THUMBS / _stats_name(name)
+    try:
+        stats = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stats = _measure(name)
+    if stats is not None and "lights" not in stats:
+        luma = 0.2126 * stats["mean"][0] + 0.7152 * stats["mean"][1] + 0.0722 * stats["mean"][2]
+        # Only a picture that shows night has lights worth finding.
+        stats["lights"] = luma < NIGHT_LUMA and find_lights(image_path(name), THUMBS / _lights_name(name))
+        THUMBS.mkdir(parents=True, exist_ok=True)
+        _write_whole(path, json.dumps(stats).encode("utf-8"))
+    return stats
+
+
+def _write_whole(path: Path, data: bytes) -> None:
+    """Write a file whole or not at all: the page (or another reader) may read it any time."""
+    part = path.with_name(path.name + ".part")
+    part.write_bytes(data)
+    try:
+        os.replace(part, path)
+    except OSError:   # in use (Windows): the copy there is as good
+        part.unlink(missing_ok=True)
 
 
 def lights_url(name: str) -> Optional[str]:
@@ -245,6 +323,55 @@ def light_score(r: float, g: float, b: float, local: float) -> float:
     return max(_smooth(0.08, 0.22, luma - local) * lamp, star)
 
 
+# light_score is 0 unless luma is over 0.35 (both of its cues need that), and luma is never
+# over the brightest channel: so only pixels with a channel of at least this (of 255) can be lights.
+_LIGHT_FLOOR = math.ceil(0.35 * 255)
+_AT_FLOOR = bytes(1 if v >= _LIGHT_FLOOR else 0 for v in range(256))
+
+
+def _bright_pixels(px: bytes, line: int, w: int, h: int):
+    """(y, x) of each ARGB32 pixel bright enough to be a light. Most of a night picture is
+    dark, so the channels are compared in bulk (C speed) and only the rest are looked at one
+    by one in Python."""
+    for y in range(h):
+        row = px[y * line:y * line + 4 * w]
+        # One byte per pixel, nonzero where blue, green or red reaches the floor (alpha aside).
+        bright = (int.from_bytes(row[0::4].translate(_AT_FLOOR), "big")
+                  | int.from_bytes(row[1::4].translate(_AT_FLOOR), "big")
+                  | int.from_bytes(row[2::4].translate(_AT_FLOOR), "big"))
+        if not bright:
+            continue
+        flags = bright.to_bytes(w, "big")
+        x = flags.find(1)
+        while x >= 0:
+            yield y, x
+            x = flags.find(1, x + 1)
+
+
+def light_mask(small, around) -> Tuple[bytearray, int]:
+    """Each pixel's light_score (0-255, one byte per pixel) for an ARGB32 picture, given the
+    same picture widely blurred (`around`), and how many pixels are lit."""
+    w, h = small.width(), small.height()
+    px = bytes(small.constBits().asarray(small.sizeInBytes()))
+    bg = bytes(around.constBits().asarray(around.sizeInBytes()))
+    line, bg_line = small.bytesPerLine(), around.bytesPerLine()
+    mask = bytearray(w * h)
+    lit = 0
+    for y, x in _bright_pixels(px, line, w, h):
+        i, j = y * line + 4 * x, y * bg_line + 4 * x   # ARGB32 is B, G, R, A in memory
+        local = (0.2126 * bg[j + 2] + 0.7152 * bg[j + 1] + 0.0722 * bg[j]) / 255
+        # Both cues need the pixel brighter than 0.35 and more than 0.08 above its surroundings
+        # (light_score is 0 otherwise): most candidates (pale cloud, lit ground) stop here.
+        luma = (0.2126 * px[i + 2] + 0.7152 * px[i + 1] + 0.0722 * px[i]) / 255
+        if luma <= 0.35 or luma - local <= 0.08:
+            continue
+        score = light_score(px[i + 2] / 255, px[i + 1] / 255, px[i] / 255, local)
+        if score > 0.02:
+            mask[y * w + x] = int(score * 255)
+            lit += 1
+    return mask, lit
+
+
 def find_lights(src: Path, dest: Path, width: int = 960) -> bool:
     """Save the picture's lights alone to `dest` (a PNG, transparent elsewhere), found
     on a `width`-wide copy and cut from the full picture. False when there are none."""
@@ -263,20 +390,7 @@ def find_lights(src: Path, dest: Path, width: int = 960) -> bool:
     around = small.scaled(max(1, w // step), max(1, h // step), Qt.AspectRatioMode.IgnoreAspectRatio,
                           Qt.TransformationMode.SmoothTransformation).scaled(
         w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    px = bytes(small.constBits().asarray(small.sizeInBytes()))
-    bg = bytes(around.constBits().asarray(around.sizeInBytes()))
-    line, bg_line = small.bytesPerLine(), around.bytesPerLine()
-    mask = bytearray(w * h)
-    lit = 0
-    for y in range(h):
-        row, bg_row = y * line, y * bg_line
-        for x in range(w):
-            i, j = row + 4 * x, bg_row + 4 * x   # ARGB32 is B, G, R, A in memory
-            local = (0.2126 * bg[j + 2] + 0.7152 * bg[j + 1] + 0.0722 * bg[j]) / 255
-            score = light_score(px[i + 2] / 255, px[i + 1] / 255, px[i] / 255, local)
-            if score > 0.02:
-                mask[y * w + x] = int(score * 255)
-                lit += 1
+    mask, lit = light_mask(small, around)
     if lit < w * h * 0.0002:
         return False
     alpha = QImage(bytes(mask), w, h, w, QImage.Format.Format_Alpha8).scaled(
@@ -286,26 +400,36 @@ def find_lights(src: Path, dest: Path, width: int = 960) -> bool:
     painter.drawImage(0, 0, alpha)
     painter.end()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    return full.save(str(dest), "PNG")
+    part = dest.with_name(dest.name + ".part")
+    if not full.save(str(part), "PNG"):
+        part.unlink(missing_ok=True)
+        return False
+    try:
+        os.replace(part, dest)   # whole, or not there: the page may ask for it any time
+    except OSError:   # in use (Windows): the copy there is as good
+        part.unlink(missing_ok=True)
+    return True
 
 
 def _measure(name: str) -> Optional[dict]:
     from aqt.qt import QImage, Qt
 
     thumb = THUMBS / _thumb_name(name)
-    image = QImage(str(thumb if thumb.exists() else image_path(name)))
+    image = read_small(thumb if thumb.exists() else image_path(name), THUMB_WIDTH)
     if image.isNull():
         return None
     image = image.scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    sums, squares, n = [0.0] * 3, [0.0] * 3, image.width() * image.height()
-    for y in range(image.height()):
-        for x in range(image.width()):
-            c = image.pixelColor(x, y)
-            for i, v in enumerate((c.redF(), c.greenF(), c.blueF())):
-                sums[i] += v
-                squares[i] += v * v
-    mean = [v / n for v in sums]
-    std = [math.sqrt(max(sq / n - m * m, 0)) for sq, m in zip(squares, mean, strict=True)]
+    image = image.convertToFormat(QImage.Format.Format_ARGB32)   # B, G, R, A bytes, not premultiplied
+    w, h, line = image.width(), image.height(), image.bytesPerLine()
+    px = bytes(image.constBits().asarray(image.sizeInBytes()))
+    if line != 4 * w:
+        px = b"".join(px[y * line:y * line + 4 * w] for y in range(h))
+    n = w * h
+    # Red, green, blue: each channel's bytes in bulk, in 0-1 units.
+    channels = [px[2::4], px[1::4], px[0::4]]
+    mean = [sum(c) / 255 / n for c in channels]
+    squares = [sum(v * v for v in c) / (255 * 255) / n for c in channels]
+    std = [math.sqrt(max(sq - m * m, 0)) for sq, m in zip(squares, mean, strict=True)]
     return {"mean": [round(v, 4) for v in mean], "std": [round(v, 4) for v in std]}
 
 

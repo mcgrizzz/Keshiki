@@ -112,7 +112,7 @@
   text-decoration: underline 1px var(--kiso-accent); text-underline-offset: 2px; }
 .aligned select.text-outline, .color-choice select { justify-self: start; width: auto; }
 .backdrop-mock .mock-table { background: color-mix(in srgb, var(--canvas-elevated, #363636) var(--kk-table, 40%), transparent);
-                             backdrop-filter: blur(calc(var(--kk-table-frost, 0px) * 0.5)); }
+                             backdrop-filter: var(--kk-table-frost, none); }
 .mock-addon { width: fit-content; margin: 4% auto 0; text-align: center; border: 1px solid transparent; }
 .mock-stats { display: flex; justify-content: center; gap: 2.4em; margin: .8em 0; }
 .mock-stats span { display: flex; flex-direction: column; }
@@ -122,7 +122,7 @@
 .backdrop-mock.paneled .mock-addon {
   padding: calc(var(--kk-pad, 14px) * 0.5); border-color: var(--border-subtle, #252525); border-radius: 8px;
   background: color-mix(in srgb, var(--kk-panel-color, #363636) var(--kk-panel, 40%), transparent);
-  backdrop-filter: blur(calc(var(--kk-panel-frost, 0px) * 0.5));
+  backdrop-filter: var(--kk-panel-frost, none);
 }
 .color-choice { display: flex; align-items: center; gap: 8px; }
 .color-choice input[type=color] { width: 40px; height: 26px; padding: 0 2px; border: 1px solid var(--kiso-border); border-radius: 6px; background: none; }

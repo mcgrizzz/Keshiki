@@ -38,7 +38,17 @@ Object.assign(ICONS, {
 
 const sceneById = (id) => draft.scenes.find((s) => s.id === id);
 const isLinked = (name) => !!name && name.startsWith("@");
-const pictureInfo = (name) => images.find((i) => i.name === name) || linked[name] || {};
+// The library by name, made again whenever `images` is replaced (it's never changed in place):
+// a page of thumbnails looks each one up, and a big library made that slow.
+let byName = new Map(), indexed = null;
+const pictureInfo = (name) => {
+  if (indexed !== images) {
+    byName = new Map();
+    for (const i of images) if (!byName.has(i.name)) byName.set(i.name, i);   // the first, as find() had it
+    indexed = images;
+  }
+  return byName.get(name) || linked[name] || {};
+};
 const imageUrl = (name) => pictureInfo(name).url;
 const thumbsMade = {};   // linked pictures' thumbnails made since the page loaded (keshikiThumbs)
 const thumbUrl = (name) => pictureInfo(name).thumb || thumbsMade[name] || "";
@@ -1339,8 +1349,9 @@ function styleBackdropMock() {
   if (!box) return;
   const { table, panel, text } = draft.backdrops;
   const vars = {
-    "--kk-table": table.opacity + "%", "--kk-table-frost": table.frost + "px",
-    "--kk-panel": panel.opacity + "%", "--kk-panel-frost": panel.frost + "px", "--kk-pad": panel.padding + "px",
+    // At half the frost: the preview is about half the window's size.
+    "--kk-table": table.opacity + "%", "--kk-table-frost": keshiki.frost(table.frost * 0.5),
+    "--kk-panel": panel.opacity + "%", "--kk-panel-frost": keshiki.frost(panel.frost * 0.5), "--kk-pad": panel.padding + "px",
     "--kk-panel-color": panel.color || "var(--canvas-elevated)",
   };
   for (const [k, v] of Object.entries(vars)) box.style.setProperty(k, v);

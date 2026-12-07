@@ -26,7 +26,7 @@ from ._kiso import config as kiso_config
 from ._kiso.hooks import Subscriptions, guard
 from .config import ADDON_PACKAGE, migrate
 from .display import Display
-from .schedule import build_look, screen_source
+from .schedule import build_look, pictures_soon, screen_source
 from .sun import location_sun
 
 log = logging.getLogger(__name__)
@@ -76,6 +76,7 @@ class Renderer(QObject):
         self._progress: Optional[float] = None
         self._all_done: Optional[bool] = None
         self._watching = False   # the screens (watch_screens)
+        self._warming = False   # pictures being measured on a worker (warm_stats)
         self.torn_down = False   # a dev reload replaced it (a settings window open since may still call it)
         self.enabled = True   # False once turned off in Tools > Add-ons, until Anki restarts
         self.subs = Subscriptions(log)
@@ -115,17 +116,30 @@ class Renderer(QObject):
 
     def refresh_folders(self) -> None:
         """Linked albums catch up with their folders (at startup); links no album uses go.
-        A folder problem is logged, never stops the background."""
-        cfg = copy.deepcopy(self.cfg)
+        The folders are scanned on a worker: a big folder, or one on a slow or unplugged
+        drive, would hold up Anki's start. Meanwhile the albums show their last scan's
+        pictures. A folder problem is logged, never stops the background."""
         try:
-            changed, _missing = folders.refresh(cfg)
-            library.prune_links(folders.links_in_use(cfg))
+            library.prune_links(folders.links_in_use(self.cfg))
         except OSError:
-            log.exception("Couldn't rescan linked folders")
+            log.exception("Couldn't prune folder links")
+        if not folders.linked_albums(self.cfg):
             return
-        if changed:
-            self.mw.addonManager.writeConfig(ADDON_PACKAGE, cfg)
-            self.set_config(cfg)
+        base = self.cfg
+        cfg = copy.deepcopy(base)
+
+        def done(future) -> None:
+            try:
+                changed, _missing = future.result()
+            except OSError:
+                log.exception("Couldn't rescan linked folders")
+                return
+            # Settings saved meanwhile are newer: the settings page rescans when it opens.
+            if changed and not self.torn_down and self.cfg is base:
+                self.mw.addonManager.writeConfig(ADDON_PACKAGE, cfg)
+                self.set_config(cfg)
+
+        self.mw.taskman.run_in_background(lambda: folders.refresh(cfg), done, uses_collection=False)
 
     def teardown(self) -> None:
         """Undo install(), for a dev reload; pages keep their background until redrawn."""
@@ -206,6 +220,25 @@ class Renderer(QObject):
             copy_url=self.display.url,   # a blurred screen: copies
         )
 
+    def warm_stats(self) -> None:
+        """Measure the pictures the screens show next on a worker (library.image_stats: slow
+        for a new picture, and a look needs it at once), a batch at a time."""
+        if self._warming:
+            return
+        cfg, now = self.active_config(), now_minutes()
+        names = [name for screen in ("main", "study")
+                 for name in pictures_soon(cfg, screen, now_minutes=now, launch_seed=self.launch_seed,
+                                           all_done=self.all_done, chosen=self.chosen)
+                 if not library.known_stats(name)]
+        if not names:
+            return
+        self._warming = True
+
+        def done(_future) -> None:
+            self._warming = False
+
+        self.mw.taskman.run_in_background(lambda: library.warm_stats(names), done, uses_collection=False)
+
     def sun_today(self, day_cfg: dict, today: date, offset: float):
         if day_cfg.get("source") != "location":
             return None
@@ -284,6 +317,8 @@ class Renderer(QObject):
         if self.mw.col is None:
             return
         look = self.look()
+        if look is not None and self.scene_look is None:
+            self.warm_stats()
         if look == self.shown:
             return
         before, self.shown = self.shown, look

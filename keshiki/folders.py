@@ -54,7 +54,8 @@ def refresh(cfg: dict) -> Tuple[bool, List[str]]:
 def pictures(cfg: dict) -> Dict[str, Dict[str, str]]:
     """Where the page finds each linked picture, hidden ones too (they aren't in the image
     library's list)."""
-    return {name: library.picture_info(name) for album in linked_albums(cfg)
+    made = library.made_thumbs()
+    return {name: library.picture_info(name, made) for album in linked_albums(cfg)
             for name in [v.get("image") for v in album.get("versions") or []] + list(album["folder"].get("hidden") or [])
             if name}
 
@@ -62,6 +63,7 @@ def pictures(cfg: dict) -> Dict[str, Dict[str, str]]:
 def make_thumbs(names: Iterable[str]) -> None:
     """Thumbnails for linked pictures that don't have one yet (slow for big folders: run it
     off the main thread)."""
+    made = library.made_thumbs()
     for name in names:
-        if not (library.THUMBS / library._thumb_name(name)).exists():
+        if not library.has_thumb(name, made):
             library.make_thumb(library.image_path(name), name)

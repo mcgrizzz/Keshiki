@@ -147,7 +147,8 @@ class SettingsBridge(kiso_settings.Bridge):
         """Make linked pictures' missing thumbnails in the background, a few at a time, handing
         each batch to the page as it's done (keshikiThumbs)."""
         names = cfg_or_names if isinstance(cfg_or_names, list) else list(folders.pictures(cfg_or_names))
-        self._thumb_batches([n for n in names if not (library.THUMBS / library._thumb_name(n)).exists()])
+        made = library.made_thumbs()
+        self._thumb_batches([n for n in names if not library.has_thumb(n, made)])
 
     def _thumb_batches(self, names: list) -> None:
         if not names:
@@ -156,7 +157,8 @@ class SettingsBridge(kiso_settings.Bridge):
 
         def done(_result) -> None:
             # A picture Qt can't read gets no thumbnail: then the picture itself.
-            made = {n: library.thumb_url(n) for n in batch}
+            there = library.made_thumbs()
+            made = {n: library.thumb_url(n, there) for n in batch}
             self.eval_js(f"window.keshikiThumbs && keshikiThumbs({json.dumps(made)})")
             self._thumb_batches(rest)
 
@@ -190,7 +192,8 @@ class SettingsBridge(kiso_settings.Bridge):
         scene = new_scene("album", name=name, images=names)
         scene["folder"] = {"path": path, "link": link, "subfolders": subfolders}
         self._thumbs(names)
-        return {"scene": scene, "linked": {n: library.picture_info(n) for n in names}}
+        made = library.made_thumbs()
+        return {"scene": scene, "linked": {n: library.picture_info(n, made) for n in names}}
 
     def op_rescan(self, folder) -> dict:
         names = folders.scan(folder)
@@ -198,7 +201,8 @@ class SettingsBridge(kiso_settings.Bridge):
             return {"missing": True}
         hidden = folder.get("hidden") or []
         self._thumbs(names + hidden)
-        return {"images": names, "hidden": hidden, "linked": {n: library.picture_info(n) for n in names + hidden}}
+        made = library.made_thumbs()
+        return {"images": names, "hidden": hidden, "linked": {n: library.picture_info(n, made) for n in names + hidden}}
 
     def _window_size(self) -> list:
         """The main area's shape, so the image picker can show what it will crop."""
